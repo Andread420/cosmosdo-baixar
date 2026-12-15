@@ -1,0 +1,23 @@
+name: publicar-instalador
+on:
+  push:
+    branches: ['subir-*']
+permissions:
+  contents: write
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: juntar, conferir e publicar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#subir-}"
+          ARQ="CosmosDO-Setup-${VER}.exe"
+          cat partes/${ARQ}.parte* > "${ARQ}"
+          grep "  ${ARQ}\$" partes/SHA256SUMS | sha256sum -c -
+          gh release view "v${VER}" >/dev/null 2>&1 || gh release create "v${VER}" --title "CosmosDO ${VER}" --notes "Instalador do CosmosDO ${VER} para Windows. Site: https://cosmosdo.com"
+          gh release upload "v${VER}" "${ARQ}" --clobber
+          git push origin --delete "${GITHUB_REF_NAME}"
