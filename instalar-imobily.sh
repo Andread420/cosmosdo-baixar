@@ -30,8 +30,14 @@ TEM_TTY=0; [ -t 0 ] && [ -t 1 ] && TEM_TTY=1
 # ---------------------------------------------------------------- pacotes do sistema
 passo "pacotes do sistema"
 for t in 1 2 3; do apt-get update -qq && break; echo "apt update falhou (espelho sincronizando?), tentando de novo em 20 s"; sleep 20; done
-apt-get install -y -qq curl ca-certificates git rsync openssl sudo cron nginx ufw fail2ban \
-  certbot python3-certbot-nginx iproute2 xz-utils >/dev/null
+PACOTES="curl ca-certificates git rsync openssl sudo cron nginx ufw fail2ban certbot python3-certbot-nginx iproute2 xz-utils"
+if ! apt-get install -y -qq $PACOTES >/dev/null; then
+  echo "(ajustando a instalação do nginx e tentando de novo)"
+  # VPS sem IPv6: o site padrão do nginx escuta em [::]:80 e a instalação do nginx falha; tira essa linha e termina
+  [ -e /proc/net/if_inet6 ] || sed -i '/listen \[::\]/d' /etc/nginx/sites-available/default
+  dpkg --configure -a && apt-get install -y -qq $PACOTES >/dev/null || falha "apt não instalou os pacotes"
+fi
+V6=""; [ -e /proc/net/if_inet6 ] && V6=1
 
 # ---------------------------------------------------------------- Node 22
 node_ok() { command -v node >/dev/null 2>&1 && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a===22&&b>=13?0:1)'; }
@@ -167,7 +173,8 @@ else
   cat > $NGX <<EOF
 $MARCA
 server {
-    listen 80;
+    listen 80;${V6:+
+    listen [::]:80;}
     server_name $NOMES;
     client_max_body_size 120m;
     location / {
@@ -182,7 +189,8 @@ EOF
   if [ -z "$DOMINIO" ]; then
     cat >> $NGX <<EOF
 server {
-    listen 80$PADRAO;
+    listen 80$PADRAO;${V6:+
+    listen [::]:80$PADRAO;}
     server_name _;
     client_max_body_size 120m;
     location / {
@@ -228,12 +236,13 @@ cat > /usr/local/sbin/imobily-backup <<'EOF'
 set -euo pipefail
 DESTINO=/var/backups/imobily; DADOS=/var/lib/imobily
 DIA=$(date +%Y-%m-%d); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+rsync -a --exclude 'backups/' --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' "$DADOS/" "$T/"
 cd "$DADOS"
 find . -name '*.db' -not -path '*/backups/*' | while read -r f; do
   mkdir -p "$T/$(dirname "$f")"
-  node -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.argv[1],{readOnly:true});d.prepare("VACUUM INTO ?").run(process.argv[2]);d.close()' "$f" "$T/$f" 2>/dev/null
+  node --no-warnings -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.argv[1],{readOnly:true});d.prepare("VACUUM INTO ?").run(process.argv[2]);d.close()' "$f" "$T/$f"
 done
-tar -czf "$DESTINO/imobily-$DIA.tgz" --exclude='*/backups' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' -C "$DADOS" . -C "$T" .
+tar -czf "$DESTINO/imobily-$DIA.tgz" -C "$T" .
 chmod 600 "$DESTINO/imobily-$DIA.tgz"
 find "$DESTINO" -name 'imobily-*.tgz' -mtime +6 -delete
 EOF
@@ -241,7 +250,7 @@ chmod 750 /usr/local/sbin/imobily-backup
 echo "17 3 * * * root /usr/local/sbin/imobily-backup >> /var/log/imobily-backup.log 2>&1" > /etc/cron.d/imobily-backup
 chmod 644 /etc/cron.d/imobily-backup
 systemctl enable -q cron && systemctl start cron
-/usr/local/sbin/imobily-backup && ls -1 /var/backups/imobily | tail -1
+/usr/local/sbin/imobily-backup && echo "backup de hoje: $(ls -1 /var/backups/imobily | tail -1) ($(tar -tzf /var/backups/imobily/imobily-$(date +%Y-%m-%d).tgz | grep -c '\.db$') banco(s))"
 
 # ---------------------------------------------------------------- contas: super admin e Mari (senha digitada na tela)
 passo "contas"
