@@ -29,7 +29,7 @@ TEM_TTY=0; [ -t 0 ] && [ -t 1 ] && TEM_TTY=1
 
 # ---------------------------------------------------------------- pacotes do sistema
 passo "pacotes do sistema"
-apt-get update -qq
+for t in 1 2 3; do apt-get update -qq && break; echo "apt update falhou (espelho sincronizando?), tentando de novo em 20 s"; sleep 20; done
 apt-get install -y -qq curl ca-certificates git rsync openssl sudo cron nginx ufw fail2ban \
   certbot python3-certbot-nginx iproute2 xz-utils >/dev/null
 
