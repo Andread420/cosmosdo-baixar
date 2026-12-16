@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # instalar-imobily.sh — instala (ou atualiza) o Imobily num Ubuntu 22.04/24.04, como root.
 #
-#   bash instalar-imobily.sh <versao> <senha-do-pacote> [dominio] [--convivencia]
+#   bash instalar-imobily.sh <versao> <senha-do-pacote> [dominio] [--convivencia] [--importar=site-antigo.com.br]
 #
 # Rode com terminal (ssh -t): as senhas do super admin e da Mari são digitadas na tela.
 # Rodar de novo atualiza o código sem perder dados (usa scripts/atualizar.sh do projeto).
@@ -15,8 +15,8 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
-CONV=0; POS=()
-for a in "$@"; do case "$a" in --convivencia) CONV=1;; *) POS+=("$a");; esac; done
+CONV=0; POS=(); IMPORTAR=""
+for a in "$@"; do case "$a" in --convivencia) CONV=1;; --importar=*) IMPORTAR="${a#--importar=}";; *) POS+=("$a");; esac; done
 VERSAO="${POS[0]:-}"; SENHA="${POS[1]:-}"; DOMINIO_ARG="${POS[2]:-}"
 BASE="${IMOBILY_BASE:-https://raw.githubusercontent.com/Andread420/cosmosdo-baixar/imobily-pacotes}"
 NODE_DIST="${IMOBILY_NODE_DIST:-https://nodejs.org/dist/latest-v22.x}"
@@ -35,6 +35,9 @@ anota() { local x; for x in "$@"; do [[ " ${MUDOU[*]:-} " == *" $x "* ]] || MUDO
 [[ "$SENHA" =~ ^[A-Za-z0-9]{16,}$ ]] || falha "senha do pacote inválida (só letras e números)"
 if [ -n "$DOMINIO_ARG" ]; then
   [[ "$DOMINIO_ARG" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$ ]] || falha "domínio inválido: $DOMINIO_ARG"
+fi
+if [ -n "$IMPORTAR" ]; then
+  [[ "$IMPORTAR" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$ ]] || falha "site antigo inválido em --importar: $IMPORTAR"
 fi
 TEM_TTY=0; [ -t 0 ] && [ -t 1 ] && TEM_TTY=1
 # o super admin é do dono: login e senha digitados por ele na tela. Sem terminal, não segue.
@@ -372,14 +375,22 @@ elif [ "$TEM_TTY" = 0 ]; then
 else
   if [ "$TEM_SUPER" = 0 ]; then
     EMAIL_SUPER=""
-    while ! [[ "$EMAIL_SUPER" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; do read -r -p "E-mail do super admin (login da equipe Disthopic): " EMAIL_SUPER; done
-    echo "Senha do SUPER ADMIN (mínimo 10 caracteres):"
-    for t in 1 2 3; do $COMO_IMOBILY "$CARREGA $NODEBIN scripts/instalar.js super --email '$EMAIL_SUPER' --nome 'Equipe Disthopic'" && break; [ $t = 3 ] && falha "super admin não criado"; done
+    while ! [[ "$EMAIL_SUPER" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; do read -r -p "E-mail de contato do super admin (o usuário de entrar é: admin): " EMAIL_SUPER; done
+    echo "Senha do SUPER ADMIN, usuário admin (mínimo 10 caracteres):"
+    for t in 1 2 3; do $COMO_IMOBILY "$CARREGA $NODEBIN scripts/instalar.js super --email '$EMAIL_SUPER' --nome 'Equipe Disthopic' --usuario admin" && break; [ $t = 3 ] && falha "super admin não criado"; done
   fi
   if [ "$TEM_MARI" = 0 ]; then
-    echo "Senha da MARI CABRAL ($EMAIL_MARI, mínimo 8 caracteres):"
-    for t in 1 2 3; do $COMO_IMOBILY "$CARREGA $NODEBIN scripts/instalar.js mari --email '$EMAIL_MARI'" && break; [ $t = 3 ] && falha "conta da Mari não criada"; done
+    # a conta da imobiliária nasce com usuário mariadmin e senha provisória (troca obrigatória no primeiro acesso)
+    $COMO_IMOBILY "$CARREGA $NODEBIN scripts/instalar.js mari --email '$EMAIL_MARI'" || falha "conta da Mari não criada"
+    touch $DADOS/.usuarios-padrao-1
   fi
+fi
+# instalações antigas (contas criadas por e-mail e senha digitada): uma única vez, passa pro padrão de usuário
+if [ ! -f $DADOS/.usuarios-padrao-1 ] && [ "$CONTAS_OK" = 1 ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
+  $COMO_IMOBILY "$CARREGA $NODEBIN scripts/usuarios.js super admin" || falha "usuário do super admin não definido"
+  $COMO_IMOBILY "$CARREGA $NODEBIN scripts/usuarios.js padrao maricabral mariadmin" || falha "usuário da Mari não definido"
+  touch $DADOS/.usuarios-padrao-1
+  echo "usuários no padrão: super = admin (senha de sempre) | Mari = mariadmin (senha provisória, troca no primeiro acesso)"
 fi
 
 # ---------------------------------------------------------------- HTTPS (só com domínio, nginx e certbot já presentes)
@@ -408,11 +419,28 @@ passo "conferência"
 sleep 1
 P=http; [ "$SEGURO" = 1 ] && P=https
 if [ "$TEM_NGINX" = 1 ]; then ALVO=http://127.0.0.1:$NPORTA; else ALVO=http://127.0.0.1:$PORTA; fi
-curl -fsS -o /dev/null -H "Host: admin.$PLAT" $ALVO/saude || falha "o Imobily não respondeu em $ALVO"
+# com HTTPS ligado o nginx manda o http pro https (301): aí a conferência vai pelo https, direto neste servidor
+codigo() {
+  local c=""
+  if [ "$SEGURO" = 1 ] && [ "$TEM_NGINX" = 1 ]; then c=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "$1:443:127.0.0.1" "https://$1$2" || true); fi
+  if [ "$c" != 200 ]; then
+    c=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" "$ALVO$2" || true)
+    # http respondendo 301 = nginx mandando pro https: o site está de pé
+    [ "$c" = 301 ] && [ "$SEGURO" = 1 ] && c=200
+  fi
+  echo "$c"
+}
+C=$(codigo "admin.$PLAT" /saude)
+[ "$C" = 200 ] || falha "o Imobily não respondeu (saúde: $C)"
 if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
-  C=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: maricabral.$PLAT" $ALVO/)
+  C=$(codigo "maricabral.$PLAT" /)
   [ "$C" = 200 ] || falha "home da Mari respondeu $C"
   echo "home da Mari: 200"
+fi
+# importação do site antigo da Mari (opcional: --importar=site). Só contagens na tela; falha aqui não desfaz a instalação.
+if [ -n "$IMPORTAR" ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
+  passo "importando os imóveis de $IMPORTAR (pode levar alguns minutos por causa das fotos)"
+  sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; nice -n 10 $NODEBIN --no-warnings scripts/importar.js maricabral '$IMPORTAR' --publicar" || echo "AVISO: a importação não terminou (o resto da instalação está ok)"
 fi
 SUF=""
 if [ "$TEM_NGINX" = 1 ]; then [ "$NPORTA" != 80 ] && SUF=":$NPORTA"; else SUF=":$PORTA"; fi
