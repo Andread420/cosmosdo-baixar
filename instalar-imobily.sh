@@ -442,6 +442,14 @@ if [ -n "$IMPORTAR" ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
   passo "importando os imóveis de $IMPORTAR (pode levar alguns minutos por causa das fotos)"
   sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; nice -n 10 $NODEBIN --no-warnings scripts/importar.js maricabral '$IMPORTAR' --publicar" || echo "AVISO: a importação não terminou (o resto da instalação está ok)"
 fi
+
+# textos da Mari tirados do site antigo e postagens de exemplo em Novidades. Os dois só preenchem o que está vazio; rodar de novo não muda nada.
+if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
+  passo "textos e novidades da Mari (só o que estiver vazio)"
+  for s in textos-iniciais novidades-exemplo; do
+    if [ -f $APP/scripts/$s.js ]; then sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; $NODEBIN --no-warnings scripts/$s.js maricabral" || echo "AVISO: $s não terminou (o resto da instalação está ok)"; fi
+  done
+fi
 SUF=""
 if [ "$TEM_NGINX" = 1 ]; then [ "$NPORTA" != 80 ] && SUF=":$NPORTA"; else SUF=":$PORTA"; fi
 echo
