@@ -401,6 +401,34 @@ if [ ! -f $DADOS/.usuarios-padrao-1 ] && [ "$CONTAS_OK" = 1 ] && [ -f $DADOS/ins
   echo "usuários no padrão: super = admin (senha de sempre) | Mari = mariadmin (senha provisória, troca no primeiro acesso)"
 fi
 
+# ---------------------------------------------------------------- demonstração da página de venda
+# Instância "demo" com marca FICTÍCIA (Imobiliária Modelo): criada se não existir e mantida igual a cada execução
+# (rodar de novo não grava nada). Nunca toca na Mari nem em outra imobiliária; se já existir uma "demo" que é imobiliária
+# de verdade, não mexe. Sem a demo, a página de venda só esconde os cartões de demonstração.
+DEMO_SITUACAO=""
+if [ -f $APP/scripts/instalar.js ] && grep -q garantirDemo $APP/scripts/instalar.js; then
+  passo "demonstração da página de venda"
+  TINHA_DEMO=0; [ -f $DADOS/instancias/demo/imobily.db ] && TINHA_DEMO=1
+  DEMO_SAIDA=$($COMO_IMOBILY "$CARREGA $NODEBIN --no-warnings scripts/instalar.js demo" 2>&1 || true)
+  DEMO_SITUACAO=$(echo "$DEMO_SAIDA" | grep -m1 '^DEMO-' || echo "AVISO: a demonstração não ficou pronta (o resto da instalação está ok)")
+  echo "$DEMO_SITUACAO"
+  [ "$TINHA_DEMO" = 0 ] && [ -f $DADOS/instancias/demo/imobily.db ] && anota "$DADOS/instancias/demo (demonstração)"
+fi
+
+# DNS: IPs deste servidor e pra onde um nome aponta (A e AAAA; o IPv4 "mapeado" do getent ahostsv6 não conta)
+IPS_LOCAIS=" $(hostname -I 2>/dev/null) "
+ips_v4() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
+ips_v6() { getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}' | { grep -v '^::ffff:' || true; } | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
+# o nome aponta SÓ pra este servidor (tem A e todo A/AAAA dele é daqui)
+dns_aqui() { local ip v4; v4=$(ips_v4 "$1"); [ -n "$v4" ] || return 1; for ip in $v4 $(ips_v6 "$1"); do [[ "$IPS_LOCAIS" == *" $ip "* ]] || return 1; done; }
+# nomes do certificado da plataforma: super e Mari (como sempre) + raiz (página de venda), www e demo, estes três só se
+# o DNS deles já aponta pra cá (assim um nome sem DNS nunca derruba o certificado dos outros)
+NOMES_TLS=""
+if [ -n "$DOMINIO" ]; then
+  NOMES_TLS="admin.$DOMINIO maricabral.$DOMINIO"
+  for n in $DOMINIO www.$DOMINIO demo.$DOMINIO; do dns_aqui $n && NOMES_TLS="$NOMES_TLS $n"; done
+fi
+TLS_ARGS=""; for n in $NOMES_TLS; do TLS_ARGS="$TLS_ARGS -d $n"; done
 # ---------------------------------------------------------------- HTTPS (só com domínio, nginx e certbot já presentes)
 if [ -n "$DOMINIO" ] && [ "$SEGURO" = 0 ] && [ "$TEM_NGINX" = 1 ]; then
   passo "HTTPS"
@@ -408,7 +436,7 @@ if [ -n "$DOMINIO" ] && [ "$SEGURO" = 0 ] && [ "$TEM_NGINX" = 1 ]; then
     echo "AVISO: certbot não existe neste servidor; o Imobily segue em http."
   else
     CP=$(mktemp); cp $NGX $CP
-    if certbot --nginx -d admin.$DOMINIO -d maricabral.$DOMINIO --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
+    if certbot --nginx $TLS_ARGS --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
       escrever_env 1; systemctl restart imobily; SEGURO=1; anota "certificado: /etc/letsencrypt/live/admin.$DOMINIO"
     else
       echo "AVISO: certbot falhou; o Imobily segue em http."
@@ -417,6 +445,27 @@ if [ -n "$DOMINIO" ] && [ "$SEGURO" = 0 ] && [ "$TEM_NGINX" = 1 ]; then
       cp $CP $NGX
       nginx -t -q && systemctl reload nginx || falha "nginx -t falhou depois do certbot; confira /etc/nginx"
       echo "o site do Imobily voltou ao http (nginx ok)"
+    fi
+    rm -f $CP
+  fi
+fi
+# HTTPS já no ar: se o certificado ainda não cobre a raiz (página de venda), o www ou a demo, amplia o MESMO certificado
+# (admin.<domínio>) com o certbot --nginx, só no arquivo do Imobily. Já cobre tudo: nada acontece (rodar de novo não muda nada).
+if [ -n "$DOMINIO" ] && [ "$SEGURO" = 1 ] && [ "$TEM_NGINX" = 1 ] && command -v certbot >/dev/null; then
+  TLS_TEM=" $(openssl x509 -noout -text -in /etc/letsencrypt/live/admin.$DOMINIO/cert.pem 2>/dev/null | grep -o 'DNS:[^,[:space:]]*' | sed 's/^DNS://' | sort -u | tr '\n' ' ') "
+  TLS_FALTA=""; for n in $NOMES_TLS; do [[ "$TLS_TEM" == *" $n "* ]] || TLS_FALTA="$TLS_FALTA $n"; done
+  if [ -n "$TLS_FALTA" ]; then
+    passo "HTTPS: incluindo no certificado:$TLS_FALTA"
+    CP=$(mktemp); cp $NGX $CP
+    if certbot --nginx --cert-name admin.$DOMINIO --expand $TLS_ARGS --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
+      anota "certificado ampliado (admin.$DOMINIO):$TLS_FALTA"
+    else
+      echo "AVISO: o certbot não ampliou o certificado; o que já estava no ar segue igual."
+    fi
+    if ! nginx -t -q 2>/dev/null; then
+      cp $CP $NGX
+      nginx -t -q && systemctl reload nginx || falha "nginx -t falhou depois do certbot; confira /etc/nginx"
+      echo "o arquivo do Imobily no nginx voltou ao anterior (nginx ok)"
     fi
     rm -f $CP
   fi
@@ -451,13 +500,11 @@ if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
     echo "home da Mari: 200"
   fi
 fi
+if [ -n "$DOMINIO" ]; then
+  W=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: www.$PLAT" "$ALVO/" || true)
+  echo "página de venda: $(codigo "$PLAT" /) | demonstração: $(codigo "demo.$PLAT" /) | www: $W"
+fi
 # importação do site antigo da Mari (opcional: --importar=site). Só contagens na tela; falha aqui não desfaz a instalação.
-# DNS: IPs deste servidor e pra onde um nome aponta (A e AAAA; o IPv4 "mapeado" do getent ahostsv6 não conta)
-IPS_LOCAIS=" $(hostname -I 2>/dev/null) "
-ips_v4() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
-ips_v6() { getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}' | { grep -v '^::ffff:' || true; } | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
-# o nome aponta SÓ pra este servidor (tem A e todo A/AAAA dele é daqui)
-dns_aqui() { local ip v4; v4=$(ips_v4 "$1"); [ -n "$v4" ] || return 1; for ip in $v4 $(ips_v6 "$1"); do [[ "$IPS_LOCAIS" == *" $ip "* ]] || return 1; done; }
 if [ -n "$IMPORTAR" ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
   passo "importando os imóveis de $IMPORTAR (pode levar alguns minutos por causa das fotos)"
   if dns_aqui "$IMPORTAR"; then
@@ -629,6 +676,8 @@ echo "  site da Mari:   $P://maricabral.$PLAT$SUF/"
 if [ -z "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ]; then echo "  (pelo IP):      http://$IP$SUF/"; fi
 echo "  painel da Mari: $P://maricabral.$PLAT$SUF/painel"
 echo "  super admin:    $P://admin.$PLAT$SUF/super"
+if [ -n "$DOMINIO" ]; then echo "  página de venda: $P://$PLAT$SUF/ (www.$PLAT redireciona pra ela)"; fi
+if [ -n "$DEMO_SITUACAO" ] && [ -n "$DOMINIO" ]; then echo "  demonstração:   $P://demo.$PLAT$SUF/ ($DEMO_SITUACAO)"; fi
 echo "  backups:        /var/backups/imobily (diário, 7 dias)"
 [ -n "$DP" ] && echo "  domínio próprio: $DP_SITUACAO"
 echo
