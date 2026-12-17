@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # instalar-imobily.sh — instala (ou atualiza) o Imobily num Ubuntu 22.04/24.04, como root.
 #
-#   bash instalar-imobily.sh <versao> <senha-do-pacote> [dominio] [--convivencia] [--importar=site-antigo.com.br]
+#   bash instalar-imobily.sh <versao> <senha-do-pacote> [dominio] [--convivencia] [--importar=site-antigo.com.br] [--dominio-proprio=imobiliaria.com.br]
+#
+# --dominio-proprio=X: liga o domínio da Mari (X e www.X) no nginx do Imobily, num arquivo só dele
+#   (/etc/nginx/sites-available/imobily-dominio-X). O certificado (certbot) só é pedido quando o DNS de X já aponta pra
+#   este servidor; antes disso a tela diz o que falta e nada quebra. Com o HTTPS no ar, X vira o endereço oficial:
+#   www.X e o site no endereço da plataforma mandam 301 pra https://X. Rodar de novo não muda nada.
 #
 # Rode com terminal (ssh -t): as senhas do super admin e da Mari são digitadas na tela.
 # Rodar de novo atualiza o código sem perder dados (usa scripts/atualizar.sh do projeto).
@@ -15,8 +20,8 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
-CONV=0; POS=(); IMPORTAR=""
-for a in "$@"; do case "$a" in --convivencia) CONV=1;; --importar=*) IMPORTAR="${a#--importar=}";; *) POS+=("$a");; esac; done
+CONV=0; POS=(); IMPORTAR=""; DP=""
+for a in "$@"; do case "$a" in --convivencia) CONV=1;; --importar=*) IMPORTAR="${a#--importar=}";; --dominio-proprio=*) DP="${a#--dominio-proprio=}";; *) POS+=("$a");; esac; done
 VERSAO="${POS[0]:-}"; SENHA="${POS[1]:-}"; DOMINIO_ARG="${POS[2]:-}"
 BASE="${IMOBILY_BASE:-https://raw.githubusercontent.com/Andread420/cosmosdo-baixar/imobily-pacotes}"
 NODE_DIST="${IMOBILY_NODE_DIST:-https://nodejs.org/dist/latest-v22.x}"
@@ -38,6 +43,9 @@ if [ -n "$DOMINIO_ARG" ]; then
 fi
 if [ -n "$IMPORTAR" ]; then
   [[ "$IMPORTAR" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$ ]] || falha "site antigo inválido em --importar: $IMPORTAR"
+fi
+if [ -n "$DP" ]; then
+  [[ "$DP" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$ ]] || falha "domínio inválido em --dominio-proprio: $DP (só letras minúsculas, números, ponto e traço; sem http://)"
 fi
 TEM_TTY=0; [ -t 0 ] && [ -t 1 ] && TEM_TTY=1
 # o super admin é do dono: login e senha digitados por ele na tela. Sem terminal, não segue.
@@ -434,13 +442,35 @@ C=$(codigo "admin.$PLAT" /saude)
 [ "$C" = 200 ] || falha "o Imobily não respondeu (saúde: $C)"
 if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
   C=$(codigo "maricabral.$PLAT" /)
-  [ "$C" = 200 ] || falha "home da Mari respondeu $C"
-  echo "home da Mari: 200"
+  # com o domínio próprio no ar, o site no endereço da plataforma responde 301 pra ele (a home no domínio é conferida mais abaixo)
+  DV=""; [ "$C" = 301 ] && [ -f $APP/scripts/dominio.js ] && DV=$($COMO_IMOBILY "$CARREGA $NODEBIN --no-warnings scripts/dominio.js ver maricabral" 2>/dev/null || true)
+  if [[ "$DV" == *"principal no ar: sim"* ]]; then
+    echo "home da Mari: 301 pro domínio próprio (no ar)"
+  else
+    [ "$C" = 200 ] || falha "home da Mari respondeu $C"
+    echo "home da Mari: 200"
+  fi
 fi
 # importação do site antigo da Mari (opcional: --importar=site). Só contagens na tela; falha aqui não desfaz a instalação.
+# DNS: IPs deste servidor e pra onde um nome aponta (A e AAAA; o IPv4 "mapeado" do getent ahostsv6 não conta)
+IPS_LOCAIS=" $(hostname -I 2>/dev/null) "
+ips_v4() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
+ips_v6() { getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}' | { grep -v '^::ffff:' || true; } | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
+# o nome aponta SÓ pra este servidor (tem A e todo A/AAAA dele é daqui)
+dns_aqui() { local ip v4; v4=$(ips_v4 "$1"); [ -n "$v4" ] || return 1; for ip in $v4 $(ips_v6 "$1"); do [[ "$IPS_LOCAIS" == *" $ip "* ]] || return 1; done; }
 if [ -n "$IMPORTAR" ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
   passo "importando os imóveis de $IMPORTAR (pode levar alguns minutos por causa das fotos)"
-  sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; nice -n 10 $NODEBIN --no-warnings scripts/importar.js maricabral '$IMPORTAR' --publicar" || echo "AVISO: a importação não terminou (o resto da instalação está ok)"
+  if dns_aqui "$IMPORTAR"; then
+    # o domínio antigo já aponta pra cá: o WordPress não está mais nesse endereço (nada a importar, nada mudado)
+    echo "pulado: $IMPORTAR já aponta pra este servidor (o site antigo não responde mais nesse endereço)"
+  else
+    # já importados antes: roda de novo só pra completar (endereço antigo de cada anúncio, pro 301; anúncio novo entra
+    # como rascunho). Não republica o que a Mari tirou do ar. Primeira importação: publica, como sempre.
+    JA_WP=$(sudo -u imobily $NODEBIN --no-warnings -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.argv[1],{readOnly:true});console.log(d.prepare("SELECT count(*) n FROM imoveis WHERE origem=?").get("wordpress").n)' $DADOS/instancias/maricabral/imobily.db 2>/dev/null || echo 0)
+    PUB="--publicar"; [ "$JA_WP" != 0 ] && PUB=""
+    [ -z "$PUB" ] && echo "já importados antes: $JA_WP (só completa o que falta; não republica nada)"
+    sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; nice -n 10 $NODEBIN --no-warnings scripts/importar.js maricabral '$IMPORTAR' $PUB" || echo "AVISO: a importação não terminou (o resto da instalação está ok)"
+  fi
 fi
 
 # textos da Mari tirados do site antigo e postagens de exemplo em Novidades. Os dois só preenchem o que está vazio; rodar de novo não muda nada.
@@ -451,15 +481,156 @@ if [ -f $DADOS/instancias/maricabral/imobily.db ] && [ ! -f $DADOS/.textos-mari-
   done
   [ -f $APP/scripts/textos-iniciais.js ] && touch $DADOS/.textos-mari-1
 fi
+# ---------------------------------------------------------------- domínio próprio da Mari (--dominio-proprio=X)
+# Arquivo próprio no nginx (nunca mexe no do Imobily nem nos outros sites). Ordem: grava X e www.X no Imobily (ainda não
+# oficial) -> nginx em http (o domínio, quando apontar, já cai no site da Mari e não no site padrão deste servidor) ->
+# confere o DNS -> confere que o pedido chega neste nginx -> certbot (webroot, só se faltar) -> nginx com HTTPS -> marca X
+# como oficial no Imobily. Cada passo só age se algo mudou: rodar de novo não muda nada.
+DP_SITUACAO=""
+if [ -n "$DP" ]; then
+  passo "domínio próprio: $DP"
+  DP_W=www.$DP; [[ "$DP" == www.* ]] && DP_W=${DP#www.}
+  DP_NGX=/etc/nginx/sites-available/imobily-dominio-$DP; DP_LINK=/etc/nginx/sites-enabled/imobily-dominio-$DP
+  DP_ACME=/var/lib/imobily-acme; DP_CERT=imobily-$DP; DP_LIVE=/etc/letsencrypt/live/imobily-$DP
+  CERTBOT="${IMOBILY_CERTBOT:-certbot}"
+  DP_OUTRO=$(grep -RlsE "server_name[^;]*[[:space:]]($DP|$DP_W)[[:space:]]*[;[:space:]]" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | grep -v "/imobily-dominio-$DP\$" | head -1 || true)
+  if [ ! -f $DADOS/instancias/maricabral/imobily.db ]; then DP_SITUACAO="pendente: a conta da Mari ainda não existe"
+  elif [ "$TEM_NGINX" = 0 ]; then DP_SITUACAO="pendente: este servidor não tem nginx"
+  elif [ -n "$DP_OUTRO" ]; then DP_SITUACAO="parado: o nginx já tem outro site com $DP ($DP_OUTRO); nada foi mudado"
+  elif ! $COMO_IMOBILY "$CARREGA $NODEBIN --no-warnings scripts/dominio.js ligar maricabral '$DP'"; then DP_SITUACAO="parado: o Imobily recusou o domínio (veja acima); nada foi mudado no nginx"
+  else
+    # nomes que o certificado atual cobre (vazio = sem certificado)
+    cert_nomes() { if [ -f $DP_LIVE/cert.pem ]; then openssl x509 -noout -text -in $DP_LIVE/cert.pem 2>/dev/null | grep -o 'DNS:[^,[:space:]]*' | sed 's/^DNS://' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; fi; }
+    # conteúdo do arquivo do nginx: só http (proxy pro Imobily) ou, com certificado, http->https + https (proxy)
+    dp_conf() {
+      local nomes_tls; nomes_tls=$(cert_nomes)
+      echo "# imobily-dominio-proprio: $DP (gerado pelo instalar-imobily.sh; o instalador regrava igual)"
+      cat <<EOF
+server {
+    listen 80;${V6:+
+    listen [::]:80;}
+    server_name $DP $DP_W;
+    client_max_body_size 120m;
+    location ^~ /.well-known/acme-challenge/ {
+        root $DP_ACME;
+        default_type text/plain;
+    }
+    location / {
+EOF
+      if [ -n "$nomes_tls" ]; then echo '        return 301 https://$host$request_uri;'; else cat <<EOF
+        proxy_pass http://127.0.0.1:$PORTA;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+EOF
+      fi
+      echo "    }"
+      echo "}"
+      [ -n "$nomes_tls" ] || return 0
+      cat <<EOF
+server {
+    listen 443 ssl;${V6:+
+    listen [::]:443 ssl;}
+    server_name $nomes_tls;
+    ssl_certificate $DP_LIVE/fullchain.pem;
+    ssl_certificate_key $DP_LIVE/privkey.pem;
+EOF
+      [ -f /etc/letsencrypt/options-ssl-nginx.conf ] && echo "    include /etc/letsencrypt/options-ssl-nginx.conf;"
+      [ -f /etc/letsencrypt/ssl-dhparams.pem ] && echo "    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;"
+      cat <<EOF
+    client_max_body_size 120m;
+    location / {
+        proxy_pass http://127.0.0.1:$PORTA;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+    }
+}
+EOF
+    }
+    # grava o arquivo só se mudou; nginx -t antes do reload; se falhar, volta o anterior e não recarrega
+    dp_aplicar() {
+      local novo antes=""; novo=$(dp_conf)
+      [ -f $DP_NGX ] && antes=$(cat $DP_NGX)
+      if [ "$novo" = "$antes" ] && [ -L $DP_LINK ]; then return 0; fi
+      [ -f $DP_NGX ] || anota $DP_NGX
+      printf '%s\n' "$novo" > $DP_NGX
+      [ -L $DP_LINK ] || { ln -s $DP_NGX $DP_LINK; anota $DP_LINK; }
+      if ! nginx -t -q 2>/tmp/imobily-nginx-t.log; then
+        cat /tmp/imobily-nginx-t.log
+        if [ -n "$antes" ]; then printf '%s\n' "$antes" > $DP_NGX; else rm -f $DP_NGX $DP_LINK; fi
+        echo "ERRO: nginx -t falhou com o arquivo do domínio; o arquivo foi desfeito e o nginx NÃO foi recarregado"
+        return 1
+      fi
+      if systemctl is-active -q nginx; then systemctl reload nginx; echo "nginx: $DP_NGX gravado e recarregado"; else echo "AVISO: nginx não está ativo; não foi recarregado"; fi
+    }
+    [ -d $DP_ACME/.well-known/acme-challenge ] || { mkdir -p $DP_ACME/.well-known/acme-challenge; chmod -R 755 $DP_ACME; anota $DP_ACME; }
+    if ! dp_aplicar; then DP_SITUACAO="parado: nginx -t recusou o arquivo do domínio (nada mudou)"
+    else
+      # DNS: X precisa apontar só pra cá; www.X é bem-vindo (entra no certificado quando apontar)
+      PRONTOS=""; for n in $DP $DP_W; do dns_aqui $n && PRONTOS="$PRONTOS $n"; done; PRONTOS=${PRONTOS# }
+      for n in $DP $DP_W; do
+        v4=$(ips_v4 $n); v6=$(ips_v6 $n)
+        if [[ " $PRONTOS " == *" $n "* ]]; then echo "DNS ok: $n -> $v4"
+        else echo "DNS ainda NÃO aponta pra cá: $n -> ${v4:-nenhum endereço}${v6:+ (IPv6: $v6)} | precisa ser: $IP"; fi
+      done
+      if [[ " $PRONTOS " != *" $DP "* ]]; then
+        DP_SITUACAO="pendente: falta o DNS (registro A de $DP e de $DP_W -> $IP; e sem registro AAAA apontando pra fora). O site da Mari segue no endereço de sempre. Depois da troca, rode este mesmo comando de novo."
+      else
+        # o pedido chega neste nginx? (porta 80 aberta, nada na frente)
+        TK=imobily-teste-$(openssl rand -hex 8); echo "$TK" > $DP_ACME/.well-known/acme-challenge/$TK; chmod 644 $DP_ACME/.well-known/acme-challenge/$TK
+        CHEGA=1; for n in $PRONTOS; do [ "$(curl -s --max-time 15 http://$n/.well-known/acme-challenge/$TK || true)" = "$TK" ] || { CHEGA=0; echo "AVISO: http://$n não chegou neste nginx (porta 80 fechada? algo na frente do servidor?)"; }; done
+        rm -f $DP_ACME/.well-known/acme-challenge/$TK
+        if [ "$CHEGA" = 0 ]; then DP_SITUACAO="parado: o DNS aponta, mas o pedido não chega neste nginx; certificado não pedido"
+        else
+          FALTA_CERT=0; for n in $PRONTOS; do [[ " $(cert_nomes) " == *" $n "* ]] || FALTA_CERT=1; done
+          if [ "$FALTA_CERT" = 1 ]; then
+            DARGS=""; for n in $PRONTOS; do DARGS="$DARGS -d $n"; done
+            echo "pedindo o certificado HTTPS (Let's Encrypt) pra: $PRONTOS"
+            if $CERTBOT certonly --webroot -w $DP_ACME --cert-name $DP_CERT $DARGS --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring --expand --deploy-hook "systemctl reload nginx"; then
+              anota "certificado: $DP_LIVE"
+            else
+              echo "AVISO: o certbot não emitiu o certificado (o site segue em http no domínio)"
+            fi
+          else
+            echo "certificado já cobre: $(cert_nomes) (mantido)"
+          fi
+          if [ -z "$(cert_nomes)" ]; then DP_SITUACAO="parado: sem certificado; o domínio abre só em http e o endereço oficial segue o da plataforma"
+          elif ! dp_aplicar; then DP_SITUACAO="parado: nginx -t recusou o HTTPS do domínio (voltou o anterior)"
+          else
+            OK=0; for t in $(seq 1 20); do [ "$(curl -sk -o /dev/null -w '%{http_code}' --resolve $DP:443:127.0.0.1 https://$DP/ || true)" = 200 ] && { OK=1; break; }; sleep 2; done
+            if [ "$OK" = 0 ]; then DP_SITUACAO="parado: https://$DP não respondeu 200 por este servidor; o endereço oficial segue o da plataforma"
+            elif ! $COMO_IMOBILY "$CARREGA $NODEBIN --no-warnings scripts/dominio.js ativar maricabral '$DP'"; then DP_SITUACAO="parado: o Imobily não marcou o domínio como oficial"
+            else
+              DP_SITUACAO="no ar: https://$DP (oficial)"
+              if [[ " $(cert_nomes) " == *" $DP_W "* ]]; then
+                L=$(curl -sk -o /dev/null -w '%{http_code} %{redirect_url}' --resolve $DP_W:443:127.0.0.1 https://$DP_W/ || true)
+                echo "conferência: https://$DP -> 200 | https://$DP_W -> $L"
+              else
+                echo "conferência: https://$DP -> 200 | $DP_W ainda sem certificado (rode de novo quando o DNS dele apontar)"
+              fi
+            fi
+          fi
+        fi
+      fi
+    fi
+  fi
+  echo "domínio próprio $DP: $DP_SITUACAO"
+fi
+
 SUF=""
 if [ "$TEM_NGINX" = 1 ]; then [ "$NPORTA" != 80 ] && SUF=":$NPORTA"; else SUF=":$PORTA"; fi
 echo
 if [ "$CONTAS_OK" = 1 ]; then echo "IMOBILY-OK v$VERSAO"; else echo "IMOBILY-PARCIAL v$VERSAO (faltam as contas: rode de novo com ssh -t)"; fi
+if [[ "$DP_SITUACAO" == "no ar:"* ]]; then echo "  site da Mari:   https://$DP/ (oficial; o endereço abaixo redireciona pra ele)"; fi
 echo "  site da Mari:   $P://maricabral.$PLAT$SUF/"
 if [ -z "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ]; then echo "  (pelo IP):      http://$IP$SUF/"; fi
 echo "  painel da Mari: $P://maricabral.$PLAT$SUF/painel"
 echo "  super admin:    $P://admin.$PLAT$SUF/super"
 echo "  backups:        /var/backups/imobily (diário, 7 dias)"
+[ -n "$DP" ] && echo "  domínio próprio: $DP_SITUACAO"
 echo
 echo "Criado/alterado nesta execução (pra desfazer):"
 if [ ${#MUDOU[@]} = 0 ]; then echo "  nada novo"; else for x in "${MUDOU[@]}"; do echo "  - $x"; done; fi
