@@ -444,11 +444,12 @@ if [ -n "$IMPORTAR" ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
 fi
 
 # textos da Mari tirados do site antigo e postagens de exemplo em Novidades. Os dois só preenchem o que está vazio; rodar de novo não muda nada.
-if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
-  passo "textos e novidades da Mari (só o que estiver vazio)"
+if [ -f $DADOS/instancias/maricabral/imobily.db ] && [ ! -f $DADOS/.textos-mari-1 ]; then
+  passo "textos e novidades da Mari (uma vez só; depois disso o que ela apagar fica apagado)"
   for s in textos-iniciais novidades-exemplo; do
     if [ -f $APP/scripts/$s.js ]; then sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; $NODEBIN --no-warnings scripts/$s.js maricabral" || echo "AVISO: $s não terminou (o resto da instalação está ok)"; fi
   done
+  [ -f $APP/scripts/textos-iniciais.js ] && touch $DADOS/.textos-mari-1
 fi
 SUF=""
 if [ "$TEM_NGINX" = 1 ]; then [ "$NPORTA" != 80 ] && SUF=":$NPORTA"; else SUF=":$PORTA"; fi
