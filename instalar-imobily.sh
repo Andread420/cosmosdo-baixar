@@ -191,8 +191,20 @@ SEGURO=0; [ -n "$DOMINIO" ] && [ -d /etc/letsencrypt/live/admin.$DOMINIO ] && SE
 # convivência sem nginx: o Node responde direto na porta (todas as interfaces)
 NHOST=127.0.0.1; PROXY=1
 [ "$CONV" = 1 ] && [ "$TEM_NGINX" = 0 ] && { NHOST=0.0.0.0; PROXY=0; }
+# nomes com HTTPS válido agora (certificado do Imobily, admin.<domínio>, e o da vitrine): o Imobily só monta link https
+# pra eles; o resto (ex.: raiz e demo sem certificado) vai em http, que funciona, em vez de abrir com aviso de certificado
+cert_validos() { # $1 = pasta live do certificado; nada se não existe, já venceu ou está ilegível
+  local f=$1/cert.pem
+  { [ -f $f ] && openssl x509 -checkend 0 -noout -in $f >/dev/null 2>&1 && openssl x509 -noout -in $1/fullchain.pem >/dev/null 2>&1 && [ -s $1/privkey.pem ]; } || return 0
+  openssl x509 -noout -text -in $f 2>/dev/null | grep -o 'DNS:[^,[:space:]]*' | sed 's/^DNS://' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true
+}
+# da vitrine só conta o nome que o nginx serve mesmo em https (bloco 443 do arquivo dela) com certificado válido
+vit_servidos() { local f=/etc/nginx/sites-available/imobily-vitrine n v; [ -f $f ] || return 0; v=" $(cert_validos /etc/letsencrypt/live/imobily-vitrine-$DOMINIO) "
+  for n in $(awk '/listen 443/{a=1} a && $1=="server_name"{for(i=2;i<=NF;i++){gsub(/;/,"",$i); print $i}; a=0}' $f); do [[ "$v" == *" $n "* ]] && echo $n; done; return 0; }
+nomes_https() { [ -n "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ] || return 0; echo $(cert_validos /etc/letsencrypt/live/admin.$DOMINIO) $(vit_servidos) | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ',' | sed 's/,$//'; }
 escrever_env() {
   [ -f $ENVF ] || anota $ENVF
+  local hn=""; [ -n "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ] && hn="HTTPS_NOMES=$(nomes_https)"
   cat > $ENVF <<EOF
 # gerado por instalar-imobily.sh — sem senha aqui
 PORT=$PORTA
@@ -202,6 +214,7 @@ PLATAFORMA_HOST_SUPER=admin.$PLAT
 PASTA_DADOS=$DADOS
 ATRAS_DE_PROXY=$PROXY
 COOKIE_SEGURO=$1
+$hn
 EOF
   chmod 640 $ENVF && chown root:imobily $ENVF
 }
@@ -304,7 +317,11 @@ EOF
       falha "nginx -t falhou com o site do Imobily; o arquivo novo foi desfeito e o nginx NÃO foi recarregado"
     fi
   fi
-  if [ "$CONV" = 1 ]; then
+  # nunca recarrega (nem reinicia) o nginx com a configuração do disco quebrada: o que está no ar segue no ar
+  if ! nginx -t -q 2>/tmp/imobily-nginx-t.log; then
+    cat /tmp/imobily-nginx-t.log
+    echo "AVISO: nginx -t falha (veja acima); o nginx NÃO foi recarregado e segue com a configuração que já estava no ar"
+  elif [ "$CONV" = 1 ]; then
     if systemctl is-active -q nginx; then systemctl reload nginx; else echo "AVISO: nginx não está ativo; não foi recarregado"; fi
   else
     systemctl enable -q nginx; systemctl reload nginx 2>/dev/null || systemctl restart nginx
@@ -421,13 +438,10 @@ ips_v4() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | tr '\
 ips_v6() { getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}' | { grep -v '^::ffff:' || true; } | sort -u | tr '\n' ' ' | sed 's/ *$//' || true; }
 # o nome aponta SÓ pra este servidor (tem A e todo A/AAAA dele é daqui)
 dns_aqui() { local ip v4; v4=$(ips_v4 "$1"); [ -n "$v4" ] || return 1; for ip in $v4 $(ips_v6 "$1"); do [[ "$IPS_LOCAIS" == *" $ip "* ]] || return 1; done; }
-# nomes do certificado da plataforma: super e Mari (como sempre) + raiz (página de venda), www e demo, estes três só se
-# o DNS deles já aponta pra cá (assim um nome sem DNS nunca derruba o certificado dos outros)
+# nomes do certificado do Imobily (o mesmo da 1.1.0i): super e Mari. A raiz (página de venda), o www e a demo têm
+# arquivo e certificado próprios (vitrine, abaixo): um nome novo sem DNS, ou um certbot que falha, nunca mexe neste.
 NOMES_TLS=""
-if [ -n "$DOMINIO" ]; then
-  NOMES_TLS="admin.$DOMINIO maricabral.$DOMINIO"
-  for n in $DOMINIO www.$DOMINIO demo.$DOMINIO; do dns_aqui $n && NOMES_TLS="$NOMES_TLS $n"; done
-fi
+[ -n "$DOMINIO" ] && NOMES_TLS="admin.$DOMINIO maricabral.$DOMINIO"
 TLS_ARGS=""; for n in $NOMES_TLS; do TLS_ARGS="$TLS_ARGS -d $n"; done
 # ---------------------------------------------------------------- HTTPS (só com domínio, nginx e certbot já presentes)
 if [ -n "$DOMINIO" ] && [ "$SEGURO" = 0 ] && [ "$TEM_NGINX" = 1 ]; then
@@ -443,32 +457,146 @@ if [ -n "$DOMINIO" ] && [ "$SEGURO" = 0 ] && [ "$TEM_NGINX" = 1 ]; then
     fi
     if ! nginx -t -q 2>/dev/null; then
       cp $CP $NGX
-      nginx -t -q && systemctl reload nginx || falha "nginx -t falhou depois do certbot; confira /etc/nginx"
-      echo "o site do Imobily voltou ao http (nginx ok)"
+      if nginx -t -q 2>/dev/null; then systemctl reload nginx; echo "o site do Imobily voltou ao http (nginx ok)"
+      else echo "AVISO: o nginx -t falha por outro motivo (não é o arquivo do Imobily); o nginx NÃO foi recarregado. Confira com: nginx -t"; fi
     fi
     rm -f $CP
   fi
 fi
-# HTTPS já no ar: se o certificado ainda não cobre a raiz (página de venda), o www ou a demo, amplia o MESMO certificado
-# (admin.<domínio>) com o certbot --nginx, só no arquivo do Imobily. Já cobre tudo: nada acontece (rodar de novo não muda nada).
-if [ -n "$DOMINIO" ] && [ "$SEGURO" = 1 ] && [ "$TEM_NGINX" = 1 ] && command -v certbot >/dev/null; then
-  TLS_TEM=" $(openssl x509 -noout -text -in /etc/letsencrypt/live/admin.$DOMINIO/cert.pem 2>/dev/null | grep -o 'DNS:[^,[:space:]]*' | sed 's/^DNS://' | sort -u | tr '\n' ' ') "
-  TLS_FALTA=""; for n in $NOMES_TLS; do [[ "$TLS_TEM" == *" $n "* ]] || TLS_FALTA="$TLS_FALTA $n"; done
-  if [ -n "$TLS_FALTA" ]; then
-    passo "HTTPS: incluindo no certificado:$TLS_FALTA"
-    CP=$(mktemp); cp $NGX $CP
-    if certbot --nginx --cert-name admin.$DOMINIO --expand $TLS_ARGS --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
-      anota "certificado ampliado (admin.$DOMINIO):$TLS_FALTA"
+
+# ---------------------------------------------------------------- vitrine: página de venda (raiz), www e demonstração
+# Arquivo próprio no nginx (imobily-vitrine) e certificado próprio (imobily-vitrine-<domínio>, certbot certonly --webroot,
+# que não edita o nginx). O certificado do Imobily (admin e maricabral) e o HTTPS deles não são tocados. Do arquivo do
+# Imobily só sai o nome raiz do server_name (dois blocos com o mesmo nome: o nginx ignora o segundo). Toda gravação:
+# nginx -t antes; se falhar, os dois arquivos voltam ao que eram e o nginx NÃO é recarregado.
+# Sem certificado (limite do Let's Encrypt, DNS, rede, certbot ausente ou vencido) os três seguem em http, e o Imobily monta
+# os links deles em http (HTTPS_NOMES em $ENVF). Rodar de novo: tenta o certificado de novo; com tudo certo, não muda nada.
+VIT_SITUACAO=""
+if [ -n "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ]; then
+  passo "página de venda e demonstração: nginx e HTTPS"
+  VIT_NGX=/etc/nginx/sites-available/imobily-vitrine; VIT_LINK=/etc/nginx/sites-enabled/imobily-vitrine
+  VIT_CERT=imobily-vitrine-$DOMINIO; VIT_LIVE=/etc/letsencrypt/live/imobily-vitrine-$DOMINIO; VIT_ACME=/var/lib/imobily-acme
+  CERTBOT="${IMOBILY_CERTBOT:-certbot}"
+  VIT_NOMES="$DOMINIO www.$DOMINIO demo.$DOMINIO"
+  VIT_RE=$(echo "$VIT_NOMES" | sed 's/[.]/\\./g; s/ /|/g')
+  VIT_OUTRO=$(grep -RlsE "server_name[^;]*[[:space:]]($VIT_RE)[[:space:]]*[;[:space:]]" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | grep -vE "/imobily(-vitrine)?\$" | head -1 || true)
+  # arquivo do Imobily sem o nome raiz (só nas linhas server_name; o resto, inclusive o HTTPS do certbot, igual)
+  vit_principal() {
+    awk -v d="$DOMINIO" '{
+      p = index($0, ";")
+      if ($1 == "server_name" && p > 0) {
+        lin = substr($0, 1, p - 1); resto = substr($0, p); n = split(lin, a, /[[:space:]]+/); out = ""; k = 0; tirou = 0
+        for (i = 1; i <= n; i++) { if (a[i] == "") continue; if (a[i] == d) { tirou = 1; continue }; out = out (out == "" ? "" : " ") a[i]; k++ }
+        if (!tirou || k < 2) { print; next }
+        match($0, /^[[:space:]]*/); print substr($0, 1, RLENGTH) out resto
+      } else print
+    }' $NGX
+  }
+  vit_proxy() { cat <<EOF
+    location / {
+        proxy_pass http://127.0.0.1:$PORTA;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+    }
+EOF
+  }
+  # um bloco http por nome: com certificado válido pro nome, manda pro https; sem, atende em http mesmo
+  vit_conf() {
+    local n tls; tls=" $(cert_validos $VIT_LIVE) "
+    echo "# imobily-vitrine: $VIT_NOMES (gerado pelo instalar-imobily.sh; o instalador regrava igual)"
+    for n in $VIT_NOMES; do
+      cat <<EOF
+server {
+    listen 80;${V6:+
+    listen [::]:80;}
+    server_name $n;
+    client_max_body_size 120m;
+    location ^~ /.well-known/acme-challenge/ {
+        root $VIT_ACME;
+        default_type text/plain;
+    }
+EOF
+      if [[ "$tls" == *" $n "* ]]; then echo "    location / {"; echo '        return 301 https://$host$request_uri;'; echo "    }"; else vit_proxy; fi
+      echo "}"
+    done
+    tls=$(echo $tls)
+    [ -n "$tls" ] || return 0
+    cat <<EOF
+server {
+    listen 443 ssl;${V6:+
+    listen [::]:443 ssl;}
+    server_name $tls;
+    ssl_certificate $VIT_LIVE/fullchain.pem;
+    ssl_certificate_key $VIT_LIVE/privkey.pem;
+EOF
+    [ -f /etc/letsencrypt/options-ssl-nginx.conf ] && echo "    include /etc/letsencrypt/options-ssl-nginx.conf;"
+    [ -f /etc/letsencrypt/ssl-dhparams.pem ] && echo "    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;"
+    echo "    client_max_body_size 120m;"
+    vit_proxy
+    echo "}"
+  }
+  # grava os dois arquivos só se mudou; nginx -t antes do reload; se falhar, volta os dois e não recarrega
+  vit_aplicar() {
+    local novo princ antes="" pantes; novo=$(vit_conf); princ=$(vit_principal); pantes=$(cat $NGX)
+    [ -f $VIT_NGX ] && antes=$(cat $VIT_NGX)
+    if [ "$novo" = "$antes" ] && [ "$princ" = "$pantes" ] && [ -L $VIT_LINK ]; then return 0; fi
+    [ -f $VIT_NGX ] || anota $VIT_NGX
+    printf '%s\n' "$novo" > $VIT_NGX
+    [ "$princ" = "$pantes" ] || { printf '%s\n' "$princ" > $NGX; anota "$NGX (sem o nome raiz $DOMINIO, que passou pro $VIT_NGX)"; }
+    [ -L $VIT_LINK ] || { ln -s $VIT_NGX $VIT_LINK; anota $VIT_LINK; }
+    if ! nginx -t -q 2>/tmp/imobily-nginx-t.log; then
+      cat /tmp/imobily-nginx-t.log
+      printf '%s\n' "$pantes" > $NGX
+      if [ -n "$antes" ]; then printf '%s\n' "$antes" > $VIT_NGX; else rm -f $VIT_NGX $VIT_LINK; fi
+      echo "AVISO: nginx -t recusou a configuração; os arquivos voltaram ao que eram e o nginx NÃO foi recarregado"
+      return 1
+    fi
+    if systemctl is-active -q nginx; then systemctl reload nginx; echo "nginx: $VIT_NGX gravado e recarregado"; else echo "AVISO: nginx não está ativo; não foi recarregado"; fi
+  }
+  if ! grep -qxF "# imobily-plataforma: $PLAT porta $NPORTA" $NGX 2>/dev/null; then VIT_SITUACAO="parado: o arquivo do Imobily no nginx não é o esperado; nada foi mudado"
+  elif [ -n "$VIT_OUTRO" ]; then VIT_SITUACAO="parado: o nginx já tem outro site com um destes nomes ($VIT_OUTRO); nada foi mudado"
+  else
+    [ -d $VIT_ACME/.well-known/acme-challenge ] || { mkdir -p $VIT_ACME/.well-known/acme-challenge; chmod -R 755 $VIT_ACME; anota $VIT_ACME; }
+    if ! vit_aplicar; then VIT_SITUACAO="parado: nginx -t recusou (nada mudou; a página de venda segue como estava)"
     else
-      echo "AVISO: o certbot não ampliou o certificado; o que já estava no ar segue igual."
+      FALTA=""; for n in $VIT_NOMES; do [[ " $(cert_validos $VIT_LIVE) " == *" $n "* ]] || FALTA="$FALTA $n"; done
+      if [ -z "$FALTA" ]; then VIT_SITUACAO="https: $(cert_validos $VIT_LIVE) (certificado mantido)"
+      elif ! command -v $CERTBOT >/dev/null; then VIT_SITUACAO="http (sem certbot neste servidor)"
+      else
+        # só pede pros nomes cujo DNS aponta pra cá e cujo pedido chega neste nginx
+        PRONTOS=""; TK=imobily-teste-$(openssl rand -hex 8); echo "$TK" > $VIT_ACME/.well-known/acme-challenge/$TK; chmod 644 $VIT_ACME/.well-known/acme-challenge/$TK
+        for n in $VIT_NOMES; do
+          if ! dns_aqui $n; then echo "DNS de $n não aponta só pra cá; fica em http"
+          # (o reload do nginx não é instantâneo: até 10 tentativas)
+          elif ! ( for t in $(seq 1 10); do [ "$(curl -s --max-time 10 http://$n/.well-known/acme-challenge/$TK || true)" = "$TK" ] && exit 0; sleep 1; done; exit 1 ); then echo "http://$n não chega neste nginx; fica em http"
+          else PRONTOS="$PRONTOS $n"; fi
+        done
+        rm -f $VIT_ACME/.well-known/acme-challenge/$TK
+        if [ -z "$PRONTOS" ]; then VIT_SITUACAO="http (nenhum nome pronto pro certificado)"
+        else
+          DARGS=""; for n in $PRONTOS; do DARGS="$DARGS -d $n"; done
+          echo "pedindo o certificado HTTPS (Let's Encrypt) pra:$PRONTOS"
+          if $CERTBOT certonly --webroot -w $VIT_ACME --cert-name $VIT_CERT $DARGS --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring --expand --deploy-hook "nginx -t -q && systemctl reload nginx"; then
+            anota "certificado: $VIT_LIVE"
+          else
+            echo "AVISO: o certbot não emitiu o certificado da página de venda/demonstração (limite do Let's Encrypt, DNS ou rede). Eles seguem em http, com links em http; o HTTPS do super admin e da Mari não mudou. Rode o mesmo comando mais tarde pra tentar de novo."
+          fi
+          if ! vit_aplicar; then VIT_SITUACAO="parado: nginx -t recusou o HTTPS da vitrine (voltou o anterior, em http)"
+          elif [ -n "$(cert_validos $VIT_LIVE)" ]; then VIT_SITUACAO="https: $(cert_validos $VIT_LIVE)"
+          else VIT_SITUACAO="http (sem certificado válido)"; fi
+        fi
+      fi
     fi
-    if ! nginx -t -q 2>/dev/null; then
-      cp $CP $NGX
-      nginx -t -q && systemctl reload nginx || falha "nginx -t falhou depois do certbot; confira /etc/nginx"
-      echo "o arquivo do Imobily no nginx voltou ao anterior (nginx ok)"
-    fi
-    rm -f $CP
   fi
+  echo "vitrine: $VIT_SITUACAO"
+fi
+# o Imobily precisa saber quais nomes abrem em https (links da página de venda e da demo)
+if [ -n "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ] && [ "$(sed -n 's/^HTTPS_NOMES=//p' $ENVF)" != "$(nomes_https)" ]; then
+  escrever_env $SEGURO; systemctl restart imobily
+  for t in $(seq 1 30); do curl -sf -o /dev/null -H "Host: admin.$PLAT" http://127.0.0.1:$PORTA/saude && break; sleep 1; done
+  echo "links em https: $(nomes_https)"
 fi
 
 # ---------------------------------------------------------------- conferência final
@@ -503,6 +631,7 @@ fi
 if [ -n "$DOMINIO" ]; then
   W=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: www.$PLAT" "$ALVO/" || true)
   echo "página de venda: $(codigo "$PLAT" /) | demonstração: $(codigo "demo.$PLAT" /) | www: $W"
+  [ -n "$VIT_SITUACAO" ] && echo "página de venda e demonstração: $VIT_SITUACAO"
 fi
 # importação do site antigo da Mari (opcional: --importar=site). Só contagens na tela; falha aqui não desfaz a instalação.
 if [ -n "$IMPORTAR" ] && [ -f $DADOS/instancias/maricabral/imobily.db ]; then
@@ -676,8 +805,10 @@ echo "  site da Mari:   $P://maricabral.$PLAT$SUF/"
 if [ -z "$DOMINIO" ] && [ "$TEM_NGINX" = 1 ]; then echo "  (pelo IP):      http://$IP$SUF/"; fi
 echo "  painel da Mari: $P://maricabral.$PLAT$SUF/painel"
 echo "  super admin:    $P://admin.$PLAT$SUF/super"
-if [ -n "$DOMINIO" ]; then echo "  página de venda: $P://$PLAT$SUF/ (www.$PLAT redireciona pra ela)"; fi
-if [ -n "$DEMO_SITUACAO" ] && [ -n "$DOMINIO" ]; then echo "  demonstração:   $P://demo.$PLAT$SUF/ ($DEMO_SITUACAO)"; fi
+# página de venda e demo: https só se o certificado válido cobre o nome (senão http, que é o que funciona)
+VP=http; VD=http; HN=",$(nomes_https),"; [[ "$HN" == *",$PLAT,"* ]] && VP=https; [[ "$HN" == *",demo.$PLAT,"* ]] && VD=https
+if [ -n "$DOMINIO" ]; then echo "  página de venda: $VP://$PLAT$SUF/ (www.$PLAT redireciona pra ela)"; fi
+if [ -n "$DEMO_SITUACAO" ] && [ -n "$DOMINIO" ]; then echo "  demonstração:   $VD://demo.$PLAT$SUF/ (${DEMO_SITUACAO%% |*})"; fi
 echo "  backups:        /var/backups/imobily (diário, 7 dias)"
 [ -n "$DP" ] && echo "  domínio próprio: $DP_SITUACAO"
 echo
