@@ -657,6 +657,22 @@ if [ -f $DADOS/instancias/maricabral/imobily.db ] && [ ! -f $DADOS/.textos-mari-
   done
   [ -f $APP/scripts/textos-iniciais.js ] && touch $DADOS/.textos-mari-1
 fi
+# 1.1.0n: (1) corrige os dados dos imóveis que vieram do site antigo da Mari (tipo, bairro, preço...; não cria, não baixa foto, não mexe no que
+# ela editou à mão; o backup de hoje já foi feito acima) e (2) liga a amostra grátis da Visita 3D no imóvel dela. Cada um roda uma vez só.
+if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
+  if [ ! -f $DADOS/.corrigir-mari-1 ] && grep -qs -- '--corrigir' $APP/scripts/importar.js; then
+    passo "correção dos imóveis importados da Mari (uma vez só; só contagens)"
+    if sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; nice -n 10 $NODEBIN --no-warnings scripts/importar.js maricabral '${IMPORTAR:-maricabralimobiliaria.com}' --corrigir"; then touch $DADOS/.corrigir-mari-1
+    else echo "AVISO: a correção não terminou (nada foi perdido; roda de novo na próxima atualização)"; fi
+  fi
+  if [ -f $APP/scripts/visita-amostra.js ]; then
+    passo "amostra grátis da Visita 3D da Mari (uma vez só)"
+    AM_SAIDA=$(sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; $NODEBIN --no-warnings scripts/visita-amostra.js maricabral" 2>&1) || AM_SAIDA="AVISO: a amostra da Visita 3D não terminou (o resto da instalação está ok)"
+    echo "$AM_SAIDA"
+    # ligou agora: reinicia pra página do imóvel já sair com a visita
+    if echo "$AM_SAIDA" | grep -qE ' [1-9][0-9]* ligada'; then systemctl restart imobily; sleep 3; fi
+  fi
+fi
 # ---------------------------------------------------------------- domínio próprio da Mari (--dominio-proprio=X)
 # Arquivo próprio no nginx (nunca mexe no do Imobily nem nos outros sites). Ordem: grava X e www.X no Imobily (ainda não
 # oficial) -> nginx em http (o domínio, quando apontar, já cai no site da Mari e não no site padrão deste servidor) ->
