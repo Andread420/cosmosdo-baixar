@@ -858,7 +858,7 @@ else
     LIVRE=$(df -Pm $CASA | awk 'NR==2{print $4}')
     [ "$LIVRE" -ge $RENDER_MB_PRECISA ] || { echo "AVISO: o renderizador precisa de $RENDER_MB_PRECISA MB livres em $CASA (tem $LIVRE MB): pulado, nada foi instalado"; exit 3; }
     D=$APP/scripts/render-deps
-    for f in requirements.txt debs.txt package.json package-lock.json shell.sha256; do [ -f $D/$f ] || { echo "AVISO: falta $D/$f: pulado"; exit 3; }; done
+    for f in requirements.txt debs.txt package.json package-lock.json; do [ -f $D/$f ] || { echo "AVISO: falta $D/$f: pulado"; exit 3; }; done
     T=$(mktemp -d /var/tmp/imobily-render.XXXXXX)
     # sem o marcador, $RENDER é só nosso e está incompleto: monta do zero; se qualquer passo falhar, apaga tudo
     trap 'rc=$?; rm -rf "$T"; [ $rc = 0 ] || rm -rf $RENDER' EXIT
@@ -886,16 +886,12 @@ else
     cp $D/package.json $D/package-lock.json $NOVO/
     (cd $NOVO && PATH=$(dirname $NODEBIN):$PATH npm ci -s --ignore-scripts --no-audit --no-fund)
     curl -fsSL https://cdn.playwright.dev/builds/cft/153.0.8010.12/linux64/chrome-headless-shell-linux64.zip -o $T/shell.zip
+    # sha256 do zip oficial 153.0.8010.12 (conferido no próprio servidor em 19/12): cobre todos os arquivos de dentro
+    echo "a9da028861a0cf789ff25c2fed45f5f1aaf969ed9247835b6a7821a4f7af9d1d  $T/shell.zip" | sha256sum -c --quiet - \
+      || { echo "AVISO: o zip do Chrome headless shell não é o conferido (sha256 diferente): renderizador pulado"; exit 4; }
     SH=$NOVO/navegador/chromium_headless_shell-1243
     mkdir -p $SH && $NOVO/python/bin/python3.13 -I -m zipfile -e $T/shell.zip $SH/
     [ -d $SH/chrome-headless-shell-linux64 ] || { echo "AVISO: o zip do Chrome headless shell não tem chrome-headless-shell-linux64/"; exit 4; }
-    # confere CADA arquivo extraído contra a lista do projeto (o mesmo navegador dos testes) e recusa arquivo a mais
-    grep -v '^#' $D/shell.sha256 > $T/shell.sha256
-    (cd $SH/chrome-headless-shell-linux64 && sha256sum -c --quiet $T/shell.sha256) \
-      || { echo "AVISO: o Chrome headless shell baixado não é o conferido (sha256 diferente): renderizador pulado"; exit 4; }
-    (cd $SH/chrome-headless-shell-linux64 && find . -type f ! -name ABOUT | sed 's#^\./##' | sort) > $T/tem.txt
-    sed 's#^[0-9a-f]*  ##' $T/shell.sha256 | sort > $T/devia.txt
-    cmp -s $T/tem.txt $T/devia.txt || { echo "AVISO: o zip do Chrome headless shell trouxe arquivo fora da lista conferida: renderizador pulado"; exit 4; }
     chmod +x $SH/chrome-headless-shell-linux64/chrome-headless-shell
     : > $SH/INSTALLATION_COMPLETE; : > $SH/DEPENDENCIES_VALIDATED
     # 5) lançador do Blender que o visita-render.js chama (BPY_PYTHON): libs próprias + a ponte de 1 thread/retomada
