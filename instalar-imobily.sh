@@ -670,7 +670,9 @@ if [ -f $DADOS/instancias/maricabral/imobily.db ]; then
     AM_SAIDA=$(sudo -u imobily bash -c "set -a; . $ENVF; set +a; cd $APP; $NODEBIN --no-warnings scripts/visita-amostra.js maricabral" 2>&1) || AM_SAIDA="AVISO: a amostra da Visita 3D não terminou (o resto da instalação está ok)"
     echo "$AM_SAIDA"
     # ligou agora: reinicia pra página do imóvel já sair com a visita
-    if echo "$AM_SAIDA" | grep -qE ' [1-9][0-9]* ligada'; then systemctl restart imobily; sleep 3; fi
+    # visita ligada ou trocada pela versão nova: reinicia pra página do imóvel já sair com ela
+    if echo "$AM_SAIDA" | grep -qE ' [1-9][0-9]* (ligada|visita\(s\) atualizada)'; then systemctl restart imobily; sleep 3; fi
+    AM_CAMINHO=$(echo "$AM_SAIDA" | grep -oE '/imovel/[a-z0-9-]+' | head -1 || true)
   fi
 fi
 # ---------------------------------------------------------------- domínio próprio da Mari (--dominio-proprio=X)
@@ -812,9 +814,216 @@ EOF
   echo "domínio próprio $DP: $DP_SITUACAO"
 fi
 
+# ---------------------------------------------------------------- renderizador da Visita 3D (bloco-render.sh)
+# Colar no instalar-imobily.sh DEPOIS do passo "serviço systemd" (usa CASA, APP, DADOS, NODEBIN, ENVF, passo, anota).
+# Instala UMA vez (marcador) o renderizador em $CASA/render, sem apt e sem tocar em nada do sistema:
+#   - Python 3.13 próprio (python-build-standalone, o mesmo que o uv usa) — o do Ubuntu 24.04 é 3.12 e o bpy 5.3.1
+#     exige 3.13;
+#   - Blender 5.3.1 como módulo Python (bpy, PyPI oficial) num venv, com sha256 fixo de cada pacote;
+#   - as bibliotecas de sistema que o bpy e o Chromium headless pedem e o servidor não tem, tiradas dos .deb oficiais
+#     do Ubuntu 24.04 (sha256 fixo) e só EXTRAÍDAS em $CASA/render/lib e lib-nav (nada vai pro dpkg, nada no /usr);
+#   - sharp + Playwright (npm ci com o lock do projeto: integridade sha512) e o Chrome headless shell;
+#   - a unidade systemd imobily-render (Nice 19, CPU/IO ociosos, 1 núcleo, teto de memória, primeiro a morrer).
+# Falta de espaço ou falha aqui NÃO para a instalação do Imobily: o bloco avisa e segue sem o renderizador.
+# Rodar de novo = não faz nada (marcador). Tudo o que cria vai pra lista "pra desfazer".
+passo "renderizador da Visita 3D (Blender/Cycles próprio em $CASA/render)"
+RENDER=$CASA/render
+RENDER_MARCA="render-1 py3.13.18+20261215 bpy5.3.1 pw1.63.0 shell153.0.8010.12"
+RENDER_UNIT=/etc/systemd/system/imobily-render.service
+RENDER_MB_PRECISA=3000   # instalado ~1,5 GB + download do bpy (407 MB) aberto ao mesmo tempo + folga pros renders
+# Memória: o servidor tem 4 GB e a TechSend mora nele. O render fica com no máximo RENDER_MEM_ALTA de memória real;
+# o que passar disso vai pro swap PRÓPRIO do render (arquivo em disco), nunca pra cima da memória dos outros.
+RENDER_SWAP=$CASA/render-swap
+RENDER_SWAP_MB=4096
+RENDER_SWAP_UNIT=/etc/systemd/system/imobily-render-swap.service
+RENDER_MEM_ALTA=1400M
+RENDER_MEM_TETO=1700M
+RENDER_LISTA=$(mktemp)
+RENDER_OK=0
+if [ -f $RENDER/.instalado ] && [ "$(cat $RENDER/.instalado)" = "$RENDER_MARCA" ]; then
+  echo "renderizador já instalado ($RENDER_MARCA): nada a fazer"
+  RENDER_OK=1
+else
+  set +e
+  (
+    set -euo pipefail
+    cria() { echo "$1" >> "$RENDER_LISTA"; }
+    [ "$(uname -m)" = x86_64 ] || { echo "AVISO: renderizador só pra x86_64 (este é $(uname -m)): pulado"; exit 3; }
+    . /etc/os-release
+    [ "${VERSION_ID:-}" = 24.04 ] || { echo "AVISO: as bibliotecas do renderizador são do Ubuntu 24.04 (este é ${VERSION_ID:-?}): pulado"; exit 3; }
+    mkdir -p $CASA
+    LIVRE=$(df -Pm $CASA | awk 'NR==2{print $4}')
+    [ "$LIVRE" -ge $RENDER_MB_PRECISA ] || { echo "AVISO: o renderizador precisa de $RENDER_MB_PRECISA MB livres em $CASA (tem $LIVRE MB): pulado, nada foi instalado"; exit 3; }
+    D=$APP/scripts/render-deps
+    for f in requirements.txt debs.txt package.json package-lock.json shell.sha256; do [ -f $D/$f ] || { echo "AVISO: falta $D/$f: pulado"; exit 3; }; done
+    T=$(mktemp -d /var/tmp/imobily-render.XXXXXX)
+    # sem o marcador, $RENDER é só nosso e está incompleto: monta do zero; se qualquer passo falhar, apaga tudo
+    trap 'rc=$?; rm -rf "$T"; [ $rc = 0 ] || rm -rf $RENDER' EXIT
+    NOVO=$RENDER
+    rm -rf $NOVO && mkdir -p $NOVO/lib $NOVO/lib-nav
+    # 1) Python 3.13 (python-build-standalone, release 20261215)
+    PY=cpython-3.13.18+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+    curl -fsSL "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/${PY//+/%2B}" -o $T/py.tgz
+    echo "ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7  $T/py.tgz" | sha256sum -c --quiet -
+    mkdir -p $NOVO/python && tar -xzf $T/py.tgz -C $NOVO/python --strip-components=1
+    # 2) bpy + dependências, só com o sha256 fixado (pip recusa qualquer outro arquivo)
+    $NOVO/python/bin/python3.13 -m venv $NOVO/venv
+    TMPDIR=$T $NOVO/venv/bin/pip install -q --no-cache-dir --only-binary=:all: --require-hashes -r $D/requirements.txt
+    # 3) bibliotecas dos .deb oficiais do Ubuntu 24.04 (só extraídas; dpkg do sistema não fica sabendo)
+    grep -v '^#' $D/debs.txt | while read -r grupo nome versao caminho sha tam; do
+      [ -n "$caminho" ] || continue
+      deb=$T/$(basename $caminho)
+      [ -f $deb ] || curl -fsSL "http://archive.ubuntu.com/ubuntu/$caminho" -o $deb
+      echo "$sha  $deb" | sha256sum -c --quiet -
+      rm -rf $T/x && mkdir $T/x && dpkg-deb -x $deb $T/x
+      dest=$NOVO/lib; [ "$grupo" = navegador ] && dest=$NOVO/lib-nav
+      cp -a $T/x/usr/lib/x86_64-linux-gnu/. $dest/
+    done
+    # 4) sharp + Playwright (lock do projeto) e o Chrome headless shell que o Playwright 1.63 procura
+    cp $D/package.json $D/package-lock.json $NOVO/
+    (cd $NOVO && PATH=$(dirname $NODEBIN):$PATH npm ci -s --ignore-scripts --no-audit --no-fund)
+    curl -fsSL https://cdn.playwright.dev/builds/cft/153.0.8010.12/linux64/chrome-headless-shell-linux64.zip -o $T/shell.zip
+    SH=$NOVO/navegador/chromium_headless_shell-1243
+    mkdir -p $SH && $NOVO/python/bin/python3.13 -I -m zipfile -e $T/shell.zip $SH/
+    [ -d $SH/chrome-headless-shell-linux64 ] || { echo "AVISO: o zip do Chrome headless shell não tem chrome-headless-shell-linux64/"; exit 4; }
+    # confere CADA arquivo extraído contra a lista do projeto (o mesmo navegador dos testes) e recusa arquivo a mais
+    grep -v '^#' $D/shell.sha256 > $T/shell.sha256
+    (cd $SH/chrome-headless-shell-linux64 && sha256sum -c --quiet $T/shell.sha256) \
+      || { echo "AVISO: o Chrome headless shell baixado não é o conferido (sha256 diferente): renderizador pulado"; exit 4; }
+    (cd $SH/chrome-headless-shell-linux64 && find . -type f ! -name ABOUT | sed 's#^\./##' | sort) > $T/tem.txt
+    sed 's#^[0-9a-f]*  ##' $T/shell.sha256 | sort > $T/devia.txt
+    cmp -s $T/tem.txt $T/devia.txt || { echo "AVISO: o zip do Chrome headless shell trouxe arquivo fora da lista conferida: renderizador pulado"; exit 4; }
+    chmod +x $SH/chrome-headless-shell-linux64/chrome-headless-shell
+    : > $SH/INSTALLATION_COMPLETE; : > $SH/DEPENDENCIES_VALIDATED
+    # 5) lançador do Blender que o visita-render.js chama (BPY_PYTHON): libs próprias + a ponte de 1 thread/retomada
+    cat > $NOVO/bpy-python <<EOF
+#!/bin/sh
+# lançador do Blender (bpy) do renderizador do Imobily: bibliotecas só daqui, nada do sistema mudado
+LD_LIBRARY_PATH=$RENDER/lib exec $RENDER/venv/bin/python $APP/scripts/render-blender.py "\$@"
+EOF
+    chmod 755 $NOVO/bpy-python
+    # 6) prova antes de ligar: o bpy abre e o Chromium sobe com as libs próprias
+    LD_LIBRARY_PATH=$NOVO/lib $NOVO/venv/bin/python -c "import bpy; assert bpy.app.version_string.startswith('5.3.1')" >/dev/null 2>&1 \
+      || { echo "AVISO: o bpy não abriu com as bibliotecas próprias: renderizador pulado"; exit 4; }
+    LD_LIBRARY_PATH=$NOVO/lib-nav $SH/chrome-headless-shell-linux64/chrome-headless-shell --no-sandbox --dump-dom about:blank >/dev/null 2>&1 \
+      || { echo "AVISO: o Chrome headless shell não abriu com as bibliotecas próprias: renderizador pulado"; exit 4; }
+    chown -R root:root $RENDER && chmod -R go-w $RENDER
+    cria $RENDER
+    echo "$RENDER_MARCA" > $RENDER/.instalado
+    echo "renderizador instalado em $RENDER ($(du -sm $RENDER | cut -f1) MB)"
+  )
+  RC=$?
+  set -e
+  [ $RC = 0 ] && RENDER_OK=1 || echo "(o Imobily segue sem o renderizador; nada do sistema foi mudado)"
+fi
+# swap próprio do render: arquivo de $RENDER_SWAP_MB MB, ligado por uma unidade nossa (nada no /etc/fstab).
+# Sem swap o render não sobe (ele não cabe na memória livre junto com a TechSend).
+if [ "$RENDER_OK" = 1 ]; then
+  set +e
+  (
+    set -euo pipefail
+    if [ ! -f $RENDER_SWAP ]; then
+      LIVRE=$(df -Pm $CASA | awk 'NR==2{print $4}')
+      [ "$LIVRE" -ge $((RENDER_SWAP_MB + 2048)) ] || { echo "AVISO: sem espaço pro swap do render ($LIVRE MB livres): renderizador desligado"; exit 3; }
+      trap 'rc=$?; [ $rc = 0 ] || rm -f $RENDER_SWAP' EXIT
+      ( umask 077; : > $RENDER_SWAP )
+      fallocate -l ${RENDER_SWAP_MB}M $RENDER_SWAP 2>/dev/null || dd if=/dev/zero of=$RENDER_SWAP bs=1M count=$RENDER_SWAP_MB status=none
+      chown root:root $RENDER_SWAP && chmod 600 $RENDER_SWAP
+      mkswap -q $RENDER_SWAP >/dev/null
+      echo $RENDER_SWAP >> "$RENDER_LISTA"
+    fi
+    SWAP_TXT="[Unit]
+Description=Imobily - swap do renderizador da Visita 3D ($RENDER_SWAP)
+ConditionPathExists=$RENDER_SWAP
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/swapon $RENDER_SWAP
+ExecStop=/usr/sbin/swapoff $RENDER_SWAP
+
+[Install]
+WantedBy=multi-user.target"
+    if [ ! -f $RENDER_SWAP_UNIT ] || [ "$(cat $RENDER_SWAP_UNIT)" != "$SWAP_TXT" ]; then
+      [ -f $RENDER_SWAP_UNIT ] || echo $RENDER_SWAP_UNIT >> "$RENDER_LISTA"
+      printf '%s\n' "$SWAP_TXT" > $RENDER_SWAP_UNIT
+      systemctl daemon-reload
+      systemctl enable -q imobily-render-swap && echo "imobily-render-swap (habilitado)" >> "$RENDER_LISTA"
+    fi
+    grep -q "^$RENDER_SWAP " /proc/swaps || systemctl start imobily-render-swap 2>/dev/null || true
+    grep -q "^$RENDER_SWAP " /proc/swaps || { echo "AVISO: o swap do render não ligou (sistema de arquivos sem suporte?): renderizador desligado"; exit 4; }
+    echo "swap do render ligado ($RENDER_SWAP, $RENDER_SWAP_MB MB)"
+  )
+  RC=$?
+  set -e
+  if [ $RC != 0 ]; then
+    RENDER_OK=0
+    systemctl disable -q --now imobily-render 2>/dev/null || true
+    if ! grep -q "^$RENDER_SWAP " /proc/swaps; then   # swap não ligou: não deixa arquivo nem unidade pra trás
+      systemctl disable -q imobily-render-swap 2>/dev/null || true
+      rm -f $RENDER_SWAP_UNIT $RENDER_SWAP
+      systemctl daemon-reload
+      grep -v -e "^$RENDER_SWAP" -e "^$RENDER_SWAP_UNIT" -e '^imobily-render-swap ' "$RENDER_LISTA" > "$RENDER_LISTA.n" || true
+      mv "$RENDER_LISTA.n" "$RENDER_LISTA"
+    fi
+    echo "(o Imobily segue sem o renderizador)"
+  fi
+fi
+if [ "$RENDER_OK" = 1 ]; then
+  # unidade systemd: só (re)grava se mudou — rodar de novo não mexe em nada
+  RENDER_TXT=$(cat <<EOF
+[Unit]
+Description=Imobily - renderizador da Visita 3D (fila; por padrao so de madrugada)
+After=network.target imobily.service imobily-render-swap.service
+Requires=imobily-render-swap.service
+
+[Service]
+Type=simple
+User=imobily
+Group=imobily
+WorkingDirectory=$APP
+EnvironmentFile=$ENVF
+Environment=RENDER_CASA=$RENDER
+ExecStart=$NODEBIN scripts/render-servidor.js
+Restart=on-failure
+RestartSec=60
+# convivência: CPU e disco só quando sobram, no máximo 1 núcleo, primeiro a morrer se faltar.
+# Memória real até $RENDER_MEM_ALTA; o excesso vai pro swap do render (até 3500M), teto duro $RENDER_MEM_TETO.
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+CPUQuota=100%
+MemoryHigh=$RENDER_MEM_ALTA
+MemoryMax=$RENDER_MEM_TETO
+MemorySwapMax=3500M
+OOMScoreAdjust=1000
+TasksMax=256
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$DADOS
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+)
+  if [ ! -f $RENDER_UNIT ] || [ "$(cat $RENDER_UNIT)" != "$RENDER_TXT" ]; then
+    [ -f $RENDER_UNIT ] || echo $RENDER_UNIT >> "$RENDER_LISTA"
+    printf '%s\n' "$RENDER_TXT" > $RENDER_UNIT
+    systemctl daemon-reload
+    systemctl enable -q imobily-render && echo "imobily-render (habilitado)" >> "$RENDER_LISTA"
+    systemctl restart imobily-render
+    echo "serviço imobily-render no ar (fila em $DADOS/render; enfileirar: node scripts/render-fila.js <slug> <planta.json>)"
+  fi
+fi
+while read -r x; do [ -n "$x" ] && anota "$x"; done < "$RENDER_LISTA"
+rm -f "$RENDER_LISTA"
+
 SUF=""
 if [ "$TEM_NGINX" = 1 ]; then [ "$NPORTA" != 80 ] && SUF=":$NPORTA"; else SUF=":$PORTA"; fi
 echo
+[ -n "${AM_CAMINHO:-}" ] && echo "VISITA 3D DE AMOSTRA: https://maricabral.$DOMINIO$SUF$AM_CAMINHO"
 if [ "$CONTAS_OK" = 1 ]; then echo "IMOBILY-OK v$VERSAO"; else echo "IMOBILY-PARCIAL v$VERSAO (faltam as contas: rode de novo com ssh -t)"; fi
 if [[ "$DP_SITUACAO" == "no ar:"* ]]; then echo "  site da Mari:   https://$DP/ (oficial; o endereço abaixo redireciona pra ele)"; fi
 echo "  site da Mari:   $P://maricabral.$PLAT$SUF/"
