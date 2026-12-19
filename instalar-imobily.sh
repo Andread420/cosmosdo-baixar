@@ -847,6 +847,9 @@ else
   set +e
   (
     set -euo pipefail
+    # a instalação baixa e extrai ~1,5 GB: prioridade mínima de CPU e de disco, pra TechSend não sentir
+    renice -n 19 -p $BASHPID >/dev/null 2>&1 || true
+    ionice -c3 -p $BASHPID >/dev/null 2>&1 || true
     cria() { echo "$1" >> "$RENDER_LISTA"; }
     [ "$(uname -m)" = x86_64 ] || { echo "AVISO: renderizador só pra x86_64 (este é $(uname -m)): pulado"; exit 3; }
     . /etc/os-release
